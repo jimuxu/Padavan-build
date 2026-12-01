@@ -1,0 +1,120 @@
+# 京东云一代 RE-SP-01B：精简版 + 「应用」页（eMMC 按需安装）
+# 源：jonepjxh/padavan-TurBoTse（含 RE-SP-01B 板级支持）
+# 补丁：overlay/apply.py（LAN 94.254 / DHCP 94.10-94.199 顺序分配 / 应用菜单 / 删插件中心）
+name: Build RE-SP-01B Lite + Apps
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  build:
+    name: Build JDCLOUD-RE-SP-01B Lite + Apps (mipsel-linux-musl)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Set build date
+        run: echo "BUILD_DATE=$(TZ='Asia/Shanghai' date +%Y%m%d-%H%M)" >> "$GITHUB_ENV"
+
+      - name: Checkout build repo (overlay)
+        uses: actions/checkout@v4
+
+      - name: Checkout padavan source
+        uses: actions/checkout@v4
+        with:
+          repository: jonepjxh/padavan-TurBoTse
+          ref: main
+          fetch-depth: 1
+          path: src
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.x'   # 1.26 编出的 mipsle 二进制在 4.4 内核会 SIGSEGV
+          cache: false
+
+      - uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: turbo-re-sp-01b-apps
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bison flex gperf help2man libtool-bin texinfo python3-docutils \
+            autopoint gettext ccache autoconf automake liblzma-dev \
+            libltdl-dev liblzo2-dev curl xz-utils build-essential jq
+
+      - name: Seed udns source (upstream mirrors are dead)
+        run: |
+          mkdir -p src/trunk/download
+          curl -fL --retry 3 -o src/trunk/download/udns-0.6.tar.gz \
+            https://deb.debian.org/debian/pool/main/u/udns/udns_0.6.orig.tar.gz
+          echo "696a2d0d518da985d975a65e11d166f3f57cdbd1d42376a0b85307f49601c6e8  src/trunk/download/udns-0.6.tar.gz" | sha256sum -c -
+
+      - name: Apply lite baseline + sshd + app page flags
+        working-directory: src
+        run: |
+          CONFIGFILE=trunk/configs/templates/JDCLOUD-RE-SP-01B.config
+          test -f "$CONFIGFILE" || { echo "missing $CONFIGFILE"; exit 1; }
+          ALL_PLUGINS=(VLMCSD MSD_LITE HTOP SHADOWSOCKS XRAY V2RAY TROJAN SSOBFS \
+            SINGBOX NAIVEPROXY REDSOCKS SMARTDNS ADGUARDHOME DNSFORWARDER \
+            TRANSMISSION TRANSMISSION_WEB_CONTROL ARIA ARIA_WEB_CONTROL \
+            SMBD FTPD MINIDLNA FIREFLY XUPNPD NTFS_3G RPL2TP \
+            OPENVPN SSWAN ZEROTIER WIREGUARD FRPC FRPS SOFTETHERVPN_SERVER \
+            SOFTETHERVPN_CLIENT SOFTETHERVPN_CMD TTYD IPERF3 MTR SOCAT \
+            SRELAY DUMP1090 RTL_SDR SCUTCLIENT GDUT_DRCOM DOGCOM MINIEAP \
+            NJIT_CLIENT DDNSTO ALIDDNS SQM HTTPS SFTP OPENSSH ADBYBY)
+          for m in "${ALL_PLUGINS[@]}"; do
+            echo "CONFIG_FIRMWARE_INCLUDE_${m}=n" >> "$CONFIGFILE"
+          done
+          # sshd：用 dropbear（约 0.3MB），openssh 保持关闭
+          echo "CONFIG_FIRMWARE_INCLUDE_OPENSSH=n" >> "$CONFIGFILE"
+          echo "CONFIG_FIRMWARE_INCLUDE_DROPBEAR=y" >> "$CONFIGFILE"
+          echo "CONFIG_FIRMWARE_INCLUDE_DROPBEAR_FAST_CODE=y" >> "$CONFIGFILE"
+          echo "--- enabled plugins in lite baseline ---"
+          grep 'CONFIG_FIRMWARE_INCLUDE_.*=y' "$CONFIGFILE" | grep -v '^#' || true
+
+      - name: Apply overlay patches
+        run: python3 overlay/apply.py src
+
+      - name: Build firmware
+        working-directory: src
+        run: make JDCLOUD-RE-SP-01B TOOLCHAIN=mipsel-linux-musl
+
+      - name: Verify image contents
+        run: |
+          SRC=$(ls src/trunk/images/*.trx | head -1)
+          echo "firmware: $SRC ($(stat -c%s "$SRC") bytes)"
+          for s in appmgr Advanced_Apps easytier-core; do
+            grep -a -q "$s" "$SRC" && echo "OK: $s" || echo "WARN: $s not found in image"
+          done
+          if grep -a -q "Advanced_plugincenter" "$SRC"; then echo "FAIL: plugin center still present"; exit 1; fi
+          echo "plugin center removed: OK"
+
+      - name: Collect firmware
+        run: |
+          mkdir -p output
+          SRC=$(ls src/trunk/images/*.trx | head -1)
+          cp "$SRC" "output/TurBoTse-JDCLOUD-RE-SP-01B-4.4-lite-apps-${{ env.BUILD_DATE }}.trx"
+          ls -lh output/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: padavan-RE-SP-01B-lite-apps-${{ env.BUILD_DATE }}
+          path: output/*.trx
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: padavan-re-sp-01b-lite-apps-${{ env.BUILD_DATE }}
+          name: Padavan 京东云一代 RE-SP-01B 精简版+应用页 ${{ env.BUILD_DATE }}
+          body: |
+            精简版固件，高级设置 → 应用：微力同步 / Lucky / EasyTier 按需下载到 eMMC（/mnt/emmc/APP），不占 flash。
+            默认 LAN 192.168.94.254，DHCP 池 192.168.94.10-192.168.94.199 并顺序分配。
+            内置 dropbear（SSH 22，账号 admin，密码同 web）。插件中心已移除。
+            Target JDCLOUD-RE-SP-01B, toolchain mipsel-linux-musl, source jonepjxh/padavan-TurBoTse main.
+          files: output/*.trx
