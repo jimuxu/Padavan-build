@@ -128,7 +128,7 @@ download() {
         log "GET|$u"
         rm -f "$dest"
         curl -sk -L -f --retry 1 -m 900 -o "$dest" "$u" 2>/dev/null
-        sz=$(wc -c < "$dest" 2>/dev/null | tr -d ' ')
+        sz=$( (cat "$dest" 2>/dev/null || true) | wc -c | tr -d ' ')
         [ -z "$sz" ] && sz=0
         if [ "$sz" -gt 100000 ]; then
             # 记住可用的根地址
