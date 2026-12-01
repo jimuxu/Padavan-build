@@ -1,0 +1,295 @@
+#!/bin/sh
+# appmgr - 京东云一代(RE-SP-01B) eMMC 应用管理器
+# 安装位置固定 /mnt/emmc/APP/<app>/，程序按需从网络下载，不占 flash。
+# 用法: appmgr [status|install|start|stop|remove|enable|disable|boot] [app]
+
+APPROOT=/mnt/emmc/APP
+MNT=/mnt/emmc
+PART=/dev/mmcblk0p4
+TXT_DOMAIN=download.11223345.xyz
+DOH=https://dns.alidns.com/resolve
+ARCH=mipsel
+ARCHV=mipsle
+APPS="verysync lucky easytier"
+
+log() { echo "$*"; }
+
+# ---------------- eMMC ----------------
+ensure_mount() {
+    [ -d "$MNT" ] || mkdir -p "$MNT"
+    if mountpoint -q "$MNT" 2>/dev/null || grep -q " $MNT " /proc/mounts; then
+        return 0
+    fi
+    [ -b "$PART" ] || { log "ERR|eMMC 分区 $PART 不存在"; return 1; }
+    mount -t ext4 "$PART" "$MNT" 2>/dev/null || mount "$PART" "$MNT" 2>/dev/null
+    grep -q " $MNT " /proc/mounts || { log "ERR|挂载 $MNT 失败"; return 1; }
+    return 0
+}
+
+free_space() {
+    df -h "$MNT" 2>/dev/null | tail -1 | awk '{print $4}'
+}
+
+# ---------------- 源发现 ----------------
+discover_base() {
+    # 1) 命令行 --base 覆盖
+    [ -n "$BASE_OVERRIDE" ] && { echo "$BASE_OVERRIDE"; return; }
+    # 2) 缓存的根地址（上次成功）
+    if [ -f "$APPROOT/.base.cache" ]; then
+        cat "$APPROOT/.base.cache"
+        return
+    fi
+    # 3) TXT 记录（DoH）
+    r=$(curl -sk -m 8 "$DOH?name=$TXT_DOMAIN&type=TXT" 2>/dev/null)
+    b=$(echo "$r" | sed -n 's/.*"data":"\\"\([^\\]*\)\\".*/\1/p' | head -1)
+    [ -z "$b" ] && b=$(echo "$r" | sed -n 's/.*"data":"\([^"]*\)".*/\1/p' | head -1)
+    [ -z "$b" ] && b=$(echo "$r" | grep -o 'https\?://[^"\\]*' | head -1)
+    echo "$b"
+}
+
+normalize_base() {
+    case "$1" in
+        http://*|https://*) echo "$1" ;;
+        "") echo "" ;;
+        *) echo "http://$1" ;;
+    esac
+}
+
+# ---------------- 应用元数据 ----------------
+app_file() {
+    case "$1" in
+        verysync) echo "verysync-linux-${ARCHV}-v2.33.2.tar.gz" ;;
+        lucky)    echo "lucky_2.18.6_Linux_${ARCH}_softfloat.tar.gz" ;;
+        easytier) echo "easytier-linux-${ARCH}-v2.6.4.zip" ;;
+    esac
+}
+
+app_subdir() {
+    case "$1" in
+        verysync) echo "verysync" ;;
+        lucky)    echo "lucky" ;;
+        easytier) echo "easytier" ;;
+    esac
+}
+
+app_paths() {
+    # 相对根地址的候选路径，空格分隔（先架构子目录，再扁平）
+    f=$(app_file "$1"); d=$(app_subdir "$1")
+    echo "$d/$ARCH/$f $d/$f"
+}
+
+app_fallback() {
+    case "$1" in
+        verysync) echo "https://gh-proxy.com/https://github.com/verysync/verysync/releases/download/v2.33.2/verysync-linux-mipsle-v2.33.2.tar.gz https://ghfast.top/https://github.com/verysync/verysync/releases/download/v2.33.2/verysync-linux-mipsle-v2.33.2.tar.gz" ;;
+        lucky)    echo "https://gh-proxy.com/https://github.com/gdy666/lucky/releases/download/v2.18.6/lucky_2.18.6_Linux_mipsle_softfloat.tar.gz https://ghfast.top/https://github.com/gdy666/lucky/releases/download/v2.18.6/lucky_2.18.6_Linux_mipsle_softfloat.tar.gz" ;;
+        easytier) echo "https://gh-proxy.com/https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/easytier-linux-mipsel-v2.6.4.zip https://ghfast.top/https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/easytier-linux-mipsel-v2.6.4.zip" ;;
+    esac
+}
+
+app_ver() {
+    case "$1" in
+        verysync) echo "2.33.2" ;;
+        lucky)    echo "2.18.6" ;;
+        easytier) echo "2.6.4" ;;
+    esac
+}
+
+app_pid() {
+    case "$1" in
+        verysync) pidof verysync 2>/dev/null | awk '{print $1}' ;;
+        lucky)    pidof lucky 2>/dev/null | awk '{print $1}' ;;
+        easytier) pidof easytier-core 2>/dev/null | awk '{print $1}' ;;
+    esac
+}
+
+is_installed() {
+    d="$APPROOT/$(app_subdir "$1")"
+    case "$1" in
+        verysync) [ -x "$d/verysync" ] ;;
+        lucky)    [ -x "$d/lucky" ] ;;
+        easytier) [ -x "$d/easytier-core" ] ;;
+        *) return 1 ;;
+    esac
+}
+
+# ---------------- 下载 ----------------
+download() {
+    app="$1"; dest="$2"
+    base=$(normalize_base "$(discover_base)")
+    urls=""
+    if [ -n "$base" ]; then
+        for p in $(app_paths "$app"); do
+            urls="$urls ${base%/}/$p"
+        done
+    fi
+    urls="$urls $(app_fallback "$app")"
+
+    for u in $urls; do
+        log "GET|$u"
+        rm -f "$dest"
+        curl -sk -L -f --retry 1 -m 900 -o "$dest" "$u" 2>/dev/null
+        sz=$(wc -c < "$dest" 2>/dev/null | tr -d ' ')
+        [ -z "$sz" ] && sz=0
+        if [ "$sz" -gt 100000 ]; then
+            # 记住可用的根地址
+            case "$u" in
+                "$base"*) echo "$base" > "$APPROOT/.base.cache" ;;
+            esac
+            log "OK|$sz bytes"
+            return 0
+        fi
+        log "MISS|$(basename "$u")"
+    done
+    return 1
+}
+
+# ---------------- 安装 ----------------
+do_install() {
+    app="$1"
+    ensure_mount || return 1
+    d="$APPROOT/$(app_subdir "$app")"
+    mkdir -p "$d"
+    f=$(app_file "$app")
+    work="$APPROOT/.tmp"
+    mkdir -p "$work"
+    f="$work/$f"
+
+    log "INSTALL|$app $(app_ver "$app")"
+    download "$app" "$f" || { log "ERR|下载失败（源全部不可用）"; rm -rf "$work"; return 1; }
+
+    case "$app" in
+        verysync|lucky)
+            tar xzf "$f" -C "$work" 2>/dev/null || { log "ERR|解包失败"; rm -rf "$work"; return 1; }
+            bin=$(find "$work" -type f -name "$app" 2>/dev/null | head -1)
+            [ -z "$bin" ] && { log "ERR|包内未找到 $app"; rm -rf "$work"; return 1; }
+            cp -f "$bin" "$d/$app"
+            ;;
+        easytier)
+            inner="easytier-linux-${ARCH}/easytier-core"
+            unzip -p "$f" "$inner" > "$d/easytier-core" 2>/dev/null
+            [ -s "$d/easytier-core" ] || { log "ERR|解包失败（缺 unzip 或包结构变更）"; rm -rf "$work"; return 1; }
+            unzip -p "$f" "easytier-linux-${ARCH}/easytier-cli" > "$d/easytier-cli" 2>/dev/null
+            chmod +x "$d/easytier-cli" 2>/dev/null
+            ;;
+    esac
+
+    chmod +x "$d/$app" "$d/easytier-core" 2>/dev/null
+    rm -rf "$work"
+    echo "$(app_ver "$app")" > "$d/.version"
+    log "DONE|$app 安装完成 -> $d"
+    touch "$d/.enabled"
+    do_start "$app"
+}
+
+# ---------------- 启停 ----------------
+do_start() {
+    app="$1"
+    is_installed "$app" || { log "ERR|$app 未安装"; return 1; }
+    d="$APPROOT/$(app_subdir "$app")"
+    p=$(app_pid "$app")
+    [ -n "$p" ] && { log "INFO|$app 已在运行 pid=$p"; return 0; }
+
+    case "$app" in
+        verysync)
+            mkdir -p "$d/data"
+            cd "$d" && nohup ./verysync -H "$d/data" >"$d/verysync.log" 2>&1 &
+            sleep 6
+            # GUI 硬绑 127.0.0.1:8886，做一个 DNAT 让局域网能访问
+            echo 1 > /proc/sys/net/ipv4/conf/br0/route_localnet 2>/dev/null
+            iptables -t nat -C PREROUTING -i br0 -p tcp --dport 8886 -j DNAT --to-destination 127.0.0.1:8886 2>/dev/null \
+              || iptables -t nat -A PREROUTING -i br0 -p tcp --dport 8886 -j DNAT --to-destination 127.0.0.1:8886 2>/dev/null
+            ;;
+        lucky)
+            cd "$d" && nohup ./lucky >"$d/lucky.log" 2>&1 &
+            sleep 3
+            ;;
+        easytier)
+            if [ -f "$d/easytier.conf" ]; then
+                . "$d/easytier.conf"
+                args=""
+                [ -n "$ET_HOSTNAME" ] && args="$args --hostname \"$ET_HOSTNAME\""
+                [ -n "$ET_NAME" ] && args="$args --network-name $ET_NAME --network-secret $ET_SECRET"
+                [ -n "$ET_IPV4" ] && args="$args -i $ET_IPV4"
+                [ -n "$ET_NETS" ] && args="$args -n $ET_NETS"
+                for peer in $ET_PEERS; do args="$args -p $peer"; done
+                eval "nohup \"$d/easytier-core\" $args >\"$d/easytier.log\" 2>&1 &"
+                sleep 5
+            else
+                log "INFO|easytier 未配置：请填写 $d/easytier.conf 后再启动"
+                return 0
+            fi
+            ;;
+    esac
+
+    p=$(app_pid "$app")
+    [ -n "$p" ] && log "RUN|$app pid=$p" || log "ERR|$app 启动失败"
+}
+
+do_stop() {
+    app="$1"
+    case "$app" in
+        verysync) killall verysync 2>/dev/null ;;
+        lucky)    killall lucky 2>/dev/null ;;
+        easytier) killall easytier-core 2>/dev/null ;;
+    esac
+    sleep 2
+    log "STOP|$app"
+}
+
+do_remove() {
+    app="$1"
+    do_stop "$app" >/dev/null 2>&1
+    d="$APPROOT/$(app_subdir "$app")"
+    case "$app" in
+        verysync) rm -rf "$d" ;;
+        *) rm -f "$d/$app" "$d/.version" "$d/.enabled" ;;
+    esac
+    log "REMOVE|$app"
+}
+
+# ---------------- 状态 ----------------
+do_status() {
+    if ensure_mount; then
+        log "MOUNT|$MNT|ok|$(free_space)"
+    else
+        log "MOUNT|$MNT|fail|-"
+    fi
+    for a in $APPS; do
+        if is_installed "$a"; then
+            p=$(app_pid "$a")
+            if [ -n "$p" ]; then st=running; else st=stopped; fi
+            en="-"; [ -f "$APPROOT/$(app_subdir "$a")/.enabled" ] && en=enabled
+            log "APP|$a|installed|$st|$(app_ver "$a")|$en|$p"
+        else
+            log "APP|$a|absent|-|$(app_ver "$a")|-|"
+        fi
+    done
+    log "END"
+}
+
+do_boot() {
+    ensure_mount || return 1
+    for a in $APPS; do
+        [ -f "$APPROOT/$(app_subdir "$a")/.enabled" ] && do_start "$a"
+    done
+}
+
+# ---------------- 入口 ----------------
+BASE_OVERRIDE=""
+CMD="$1"
+APPNAME="$2"
+
+case "$CMD" in
+    install) do_install "$APPNAME" ;;
+    start)   do_start "$APPNAME" ;;
+    stop)    do_stop "$APPNAME" ;;
+    remove)  do_remove "$APPNAME" ;;
+    enable)  mkdir -p "$APPROOT/$(app_subdir "$APPNAME")"; touch "$APPROOT/$(app_subdir "$APPNAME")/.enabled"; log "ENABLE|$APPNAME" ;;
+    disable) rm -f "$APPROOT/$(app_subdir "$APPNAME")/.enabled"; log "DISABLE|$APPNAME" ;;
+    boot)    do_boot ;;
+    mount)   ensure_mount && log "MOUNT|ok|$(free_space)" || log "MOUNT|fail" ;;
+    base)    echo "$(normalize_base "$(discover_base)")" ;;
+    *)
+        do_status
+        ;;
+esac
